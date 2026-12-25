@@ -176,12 +176,3 @@ def for_symbol(sym, override="auto", equity_profile=None, open_time=None, close_
     if open_time or close_time:
         return equity_profile.with_session(open_time, close_time)
     return equity_profile
-
-
-def describe_note(profile):
-    """One line for a report, or "" for plain US equities."""
-    if profile.kind == EQUITY:
-        return ""
-    return ("Instrument: %s on %s, session %s to %s New York. %s."
-            % (profile.kind.upper(), profile.venue, profile.open.strftime("%H:%M"),
-               profile.close.strftime("%H:%M"), profile.note))
