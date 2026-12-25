@@ -309,13 +309,17 @@ class Network(unittest.TestCase):
 
     def setUp(self):
         self.calls, self.sleeps = [], []
-        self._open, self._sleep = entry._open_url, entry._sleep
+        self._open, self._sleep, self._now = entry._open_url, entry._sleep, entry.utc_now
         entry._sleep = lambda s: self.sleeps.append(s)
+        # the wall clock is pinned to the fixture's session (2026-10-19, 10:15 ET) so the
+        # suite does not drift: a real "today" more than 60 days on makes entry.py refuse
+        # the date before it ever reaches the fake Yahoo
+        entry.utc_now = lambda: datetime.datetime(2026, 10, 19, 14, 15)
         with open(TSLA) as fh:
             self.body = fh.read()
 
     def tearDown(self):
-        entry._open_url, entry._sleep = self._open, self._sleep
+        entry._open_url, entry._sleep, entry.utc_now = self._open, self._sleep, self._now
 
     def answers(self, *codes):
         seq = list(codes)
