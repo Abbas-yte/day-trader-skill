@@ -53,6 +53,7 @@ trigger, 1 otherwise. watchlist 0 when at least one symbol triggered.
 import argparse
 import datetime
 import gzip
+import importlib.util
 import json
 import os
 import re
@@ -102,6 +103,39 @@ CALENDAR_YEARS = (2026, 2027)
 OPEN = datetime.time(9, 30)
 CLOSE = datetime.time(16, 0)
 EARLY = datetime.time(13, 0)
+
+_INSTRUMENTS = None
+
+
+def _instruments():
+    """The instrument profiles that ship next to this tool. Each skill folder
+    installs on its own, so the file is loaded from its path, not imported."""
+    global _INSTRUMENTS
+    if _INSTRUMENTS is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instruments.py")
+        spec = importlib.util.spec_from_file_location("trader_instruments", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _INSTRUMENTS = mod
+    return _INSTRUMENTS
+
+
+def equity_market():
+    """The NYSE profile, from this tool's own holiday calendar."""
+    return _instruments().equity(NYSE_HOLIDAYS, NYSE_EARLY_CLOSE, CALENDAR_YEARS, OPEN, CLOSE, EARLY)
+
+
+def market_for(sym, instrument="auto", open_text=None, close_text=None):
+    """The profile for one symbol. A gold ticker gets the gold clock; --instrument
+    overrides that, and --session-open/--session-close move the hours."""
+    open_t = parse_hhmm(open_text, "--session-open") if open_text else None
+    close_t = parse_hhmm(close_text, "--session-close") if close_text else None
+    if open_t and close_t and open_t >= close_t:
+        raise EntryError("--session-open must be before --session-close")
+    try:
+        return _instruments().for_symbol(sym, instrument, equity_market(), open_t, close_t)
+    except ValueError as e:
+        raise EntryError(str(e))
 
 
 class EntryError(Exception):
@@ -200,39 +234,27 @@ def ampm(t):
 
 def trading_day(d):
     """(is_trading_day, reason). Weekends and the NYSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NYSE holiday: " + name
-    return True, ""
+    return equity_market().trading_day(d)
 
 
 def session(d):
     """(open_time, close_time) in New York time, or None if closed all day."""
-    ok, _ = trading_day(d)
-    if not ok:
-        return None
-    return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
+    return equity_market().session(d)
 
 
 def next_open(d):
-    nd = d + datetime.timedelta(days=1)
-    for _ in range(15):
-        if session(nd):
-            return "%s 09:30" % nd.isoformat()
-        nd += datetime.timedelta(days=1)
-    return None
+    return equity_market().next_open(d)
 
 
 # ---------------------------------------------------------------- Yahoo
 
-def yahoo_symbol(sym):
-    return sym.upper().replace(".", "-")
+def yahoo_symbol(sym, market=None):
+    """The Yahoo ticker: BRK.B -> BRK-B, XAUUSD -> XAUUSD=X."""
+    return (market or equity_market()).ticker(sym)
 
 
-def chart_path(sym, rng, interval):
-    return "/v8/finance/chart/%s?range=%s&interval=%s" % (yahoo_symbol(sym), rng, interval)
+def chart_path(sym, rng, interval, market=None):
+    return "/v8/finance/chart/%s?range=%s&interval=%s" % (yahoo_symbol(sym, market), rng, interval)
 
 
 def chart_range(day, today, interval):
@@ -351,9 +373,10 @@ def offline_file(path, sym):
     return path
 
 
-def get_chart(sym, interval, day=None, offline=None, today=None):
+def get_chart(sym, interval, day=None, offline=None, today=None, market=None):
     """Bars for one ticker, from Yahoo (range=1d for today) or a saved file."""
-    sym = sym.upper()
+    market = market or equity_market()
+    sym = market.canonical(sym)
     if offline:
         f = offline_file(offline, sym)
         try:
@@ -362,10 +385,11 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
             raise EntryError("could not read %s: %s" % (f, e))
     else:
         today = today or to_eastern(utc_now()).date()
-        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval))
+        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval, market))
     ch = parse_chart(text, sym)
-    if ch["symbol"] != yahoo_symbol(sym):
+    if ch["symbol"] != yahoo_symbol(sym, market):
         raise EntryError("the chart file holds %s, not %s" % (ch["symbol"], sym))
+    ch["symbol"] = market.canonical(ch["symbol"])      # XAUUSD=X -> XAUUSD; BRK-B stays BRK-B
     gran = ch["meta"].get("dataGranularity")
     if gran and gran != interval:
         raise EntryError("%s has %s bars, not %s: use --interval %s" % (sym, gran, interval, gran))
@@ -376,6 +400,7 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
 
 def read_config(path):
     cfg = dict(DEFAULTS)
+    set_by_user = set()
     if path and os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as fh:
@@ -385,8 +410,10 @@ def read_config(path):
         for k in DEFAULTS:
             if doc.get(k):
                 cfg[k] = doc[k]
+                set_by_user.add(k)
     for k in DEFAULTS:
         parse_hhmm(cfg[k], k)
+    cfg["_from_file"] = set_by_user
     return cfg
 
 
@@ -394,21 +421,30 @@ def r2(x):
     return None if x is None else round(float(x), 2) + 0.0   # + 0.0 turns -0.0 into 0.0
 
 
-def early_cutoff(day, t, close_dt):
+def early_cutoff(day, t, close_dt, market=None):
     """A cutoff on an early-close day moves up with the close: 15:30 (30 minutes
     before a 16:00 close) becomes 12:30 before a 1:00 p.m. close. A cutoff that
     is already before the early close stays."""
+    market = market or equity_market()
     at = datetime.datetime.combine(day, t)
     if at < close_dt:
         return at
-    moved = at - (datetime.datetime.combine(day, CLOSE) - close_dt)
-    return moved if moved.time() > OPEN else close_dt
+    moved = at - (datetime.datetime.combine(day, market.close) - close_dt)
+    return moved if moved.time() > market.open else close_dt
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None):
-    """Pure function: the setup's status at now_utc from one session's bars."""
-    cfg = cfg or dict(DEFAULTS)
+             min_volume_x=None, cfg=None, market=None):
+    """Pure function: the setup's status at now_utc from one session's bars.
+
+    market: the instrument profile (instruments.Profile). It defaults to the
+    NYSE, so every US-equity call behaves exactly as it always has."""
+    market = market or equity_market()
+    if cfg is None:                       # the profile's own limits, unless a config says otherwise
+        cfg = dict(DEFAULTS)
+        for k, v in market.limits.items():
+            if k in cfg:
+                cfg[k] = v
     if interval not in INTERVALS:
         raise EntryError("--interval is 5m or 1m")
     step = INTERVALS[interval]
@@ -425,22 +461,24 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
            "interval": interval, "or_minutes": or_minutes, "now": local.strftime("%Y-%m-%d %H:%M:%S"), "status": "waiting",
            "phase": "", "reason": "", "opening_range": None, "level": None, "trigger": None,
            "last": None, "forming": None, "min_volume_x": min_volume_x,
-           "prev_close": chart.get("prev_close"), "calendar_known": day.year in CALENDAR_YEARS, "_bars": []}
+           "prev_close": chart.get("prev_close"), "calendar_known": day.year in market.calendar_years,
+           "_bars": [], "_market": market}
     dt = chart.get("data_time")
     res["data_time"] = to_eastern(utc_of(dt)).strftime("%Y-%m-%d %H:%M:%S") if dt else None
-    ok, why = trading_day(day)
+    ok, why = market.trading_day(day)
     if not ok:
-        res.update(status="no-data", phase="closed", reason="the NYSE is closed today (%s)" % why,
-                   next_open=next_open(day))
+        res.update(status="no-data", phase="closed", reason=market.closed_reason(why),
+                   next_open=market.next_open(day))
         return res
-    o, c = session(day)
+    o, c = market.session(day)
     open_dt = datetime.datetime.combine(day, o)
     close_dt = datetime.datetime.combine(day, c)
-    early = c != CLOSE
+    early = c != market.close
     before = datetime.datetime.combine(day, parse_hhmm(cfg["no_entries_before"], "no_entries_before"))
-    cutoff = early_cutoff(day, parse_hhmm(cfg["no_entries_after"], "no_entries_after"), close_dt)
+    cutoff = early_cutoff(day, parse_hhmm(cfg["no_entries_after"], "no_entries_after"), close_dt, market)
     or_end = open_dt + datetime.timedelta(minutes=or_minutes)
-    res.update(opens=hm(o), closes=hm(c), early_close=NYSE_EARLY_CLOSE.get(day.isoformat()),
+    res.update(opens=hm(o), closes=hm(c), early_close=market.early_close.get(day.isoformat()),
+               instrument=market.kind, venue=market.venue,
                no_entries_before=hm(before), no_entries_after=hm(cutoff))
 
     by_slot = {}
@@ -475,7 +513,8 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     res["bars_closed"] = len(bars)
 
     if local < open_dt:
-        res.update(phase="pre-open", reason="the NYSE opens at 9:30%s" % (
+        res.update(phase="pre-open", reason="%s opens at %s%s" % (
+            market.subject, short(o),
             " and the %d-minute range is set at %s" % (or_minutes, short(or_end)) if setup == "orb" else ""))
         return res
 
@@ -534,7 +573,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     if local >= cutoff and not (pending and pending["end"] <= cutoff):
         res.update(status="expired", phase="after-close" if local >= close_dt else "after-cutoff",
                    reason="no %s by %s, the last time for a new entry%s" % (
-                       what, short(cutoff), " (1:00 p.m. early close today)" if early else ""))
+                       what, short(cutoff), " (an early close today)" if early else ""))
         return res
     res["phase"] = "open"
     if last["c"] > lvl and last in thin:
@@ -561,12 +600,17 @@ def entry_doc(res, now_utc):
     """trader/entry.json, the contract shape (plus a plain-words reason)."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
-    return {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
+    doc = {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
             "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
             "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
             "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+           "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    market = res.get("_market")
+    if market is not None and market.kind != "equity":
+        doc.update(instrument=market.kind, venue=market.venue,
+                   session={"open": res.get("opens"), "close": res.get("closes")})
+    return doc
 
 
 def write_json(path, doc):
@@ -600,6 +644,10 @@ def describe(res):
     if res.get("data_time") and res["data_time"] <= res["now"] and res["data_time"][:10] == res["date"]:
         head += ", data to %s" % res["data_time"][11:]
     out = [head]
+    market = res.get("_market")
+    if market is not None and market.kind != "equity" and res.get("opens"):
+        out.append("%s on %s: session %s to %s ET. Note: %s." % (
+            res["symbol"], market.venue, res["opens"], res["closes"], market.note))
     orr = res.get("opening_range")
     if orr:
         start = datetime.datetime.strptime(res["opens"], "%H:%M")
@@ -643,7 +691,9 @@ def describe(res):
         out.append("Early close today at 1:00 p.m. (%s): no new entries after %s." % (
             res["early_close"], res["no_entries_after"]))
     if not res.get("calendar_known"):
-        out.append("Holiday list covers %s only: check nyse.com for this date." % " and ".join(map(str, CALENDAR_YEARS)))
+        market = res.get("_market") or equity_market()
+        out.append("Holiday list covers %s only: %s." % (
+            " and ".join(map(str, market.calendar_years)), market.calendar_note))
     return out
 
 
@@ -692,12 +742,14 @@ class SimClock(object):
         self.t += datetime.timedelta(seconds=max(1, int(round(seconds))))
 
 
-def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_errors=5, on_trigger=None):
+def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_errors=5, on_trigger=None,
+               market=None):
     """Poll bar by bar until a trigger (0), expiry, the close or --until (1).
     provider(now_utc) -> chart, clock() -> naive UTC, sleep(seconds), emit(line).
     It sleeps in steps of at most `every` seconds and re-reads the clock each time,
     so a computer that dozed off catches up as soon as it wakes."""
     step = INTERVALS[opts.get("interval", "5m")]
+    market = market or equity_market()
     printed, errors, said_preopen, first = -1, 0, False, True
     next_fetch = None
     while True:
@@ -707,9 +759,9 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
             continue
         local = to_eastern(now)
         day = local.date()
-        s = session(day)
+        s = market.session(day)
         if not s:
-            emit("%s: market closed today (%s). Nothing to watch." % (day.isoformat(), trading_day(day)[1]))
+            emit("%s: market closed today (%s). Nothing to watch." % (day.isoformat(), market.trading_day(day)[1]))
             return 1, None
         open_dt = datetime.datetime.combine(day, s[0])
         close_dt = datetime.datetime.combine(day, s[1])
@@ -732,7 +784,7 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
                 return 1, None
             next_fetch = now + datetime.timedelta(seconds=every)
             continue
-        res = evaluate(chart, now, **opts)
+        res = evaluate(chart, now, market=market, **opts)
         bars = res["_bars"]
         lines = describe(res)
         fresh = first
@@ -781,7 +833,7 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
 
 # ---------------------------------------------------------------- commands
 
-def _opts(a, cfg):
+def _opts(a, cfg, market=None):
     if a.side in ("sell", "short"):
         raise EntryError("v2 plans longs only: no short entries. Watch for a buy (--side buy) instead.")
     if a.setup == "orb" and a.level is not None:
@@ -790,26 +842,33 @@ def _opts(a, cfg):
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
+    c = dict(cfg)
+    if market is not None:
+        by_user = cfg.get("_from_file") or set()
+        for k, v in market.limits.items():          # gold: entries 08:30-16:30, flat by 16:45
+            if k in DEFAULTS and k not in by_user:
+                c[k] = v
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
-            "min_volume_x": a.min_volume_x, "cfg": cfg}
+            "min_volume_x": a.min_volume_x, "cfg": c}
 
 
-def _load(a, sym, now):
+def _load(a, sym, now, market=None):
     """(chart, now). An offline file without --now is read as of its own time."""
     real_today = to_eastern(utc_now()).date()
     if a.offline and now is None:
-        ch = get_chart(sym, a.interval, offline=a.offline)
+        ch = get_chart(sym, a.interval, offline=a.offline, market=market)
         return ch, (utc_of(ch["data_time"]) if ch.get("data_time") else utc_now())
     now = now or utc_now()
-    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today), now
+    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, market), now
 
 
 def cmd_check(a):
     cfg = read_config(a.config)
-    opts = _opts(a, cfg)
     sym = a.symbol.upper()
-    chart, now = _load(a, sym, parse_now(a.now) if a.now else None)
-    res = evaluate(chart, now, **opts)
+    market = market_for(sym, a.instrument, a.session_open, a.session_close)
+    opts = _opts(a, cfg, market)
+    chart, now = _load(a, sym, parse_now(a.now) if a.now else None, market)
+    res = evaluate(chart, now, market=market, **opts)
     if a.write:
         write_json(a.write, entry_doc(res, now))
     if a.json:
@@ -824,14 +883,15 @@ def cmd_check(a):
 
 def cmd_watch(a):
     cfg = read_config(a.config)
-    opts = _opts(a, cfg)
     sym = a.symbol.upper()
+    market = market_for(sym, a.instrument, a.session_open, a.session_close)
+    opts = _opts(a, cfg, market)
     if a.every <= 0:
         raise EntryError("--every must be above 0 seconds")
     start = parse_now(a.now) if a.now else None
     if a.offline or start is not None:
         if start is None:
-            start = _load(a, sym, None)[1]
+            start = _load(a, sym, None, market)[1]
         clock = SimClock(start)
         now_fn, sleep_fn = clock.now, clock.sleep
     else:
@@ -839,7 +899,7 @@ def cmd_watch(a):
     real_today = to_eastern(utc_now()).date()
 
     def provider(now):
-        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today)
+        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, market)
 
     until = None
     if a.until:
@@ -854,13 +914,12 @@ def cmd_watch(a):
         print(line, flush=True)
 
     code, _ = watch_loop(provider, now_fn, sleep_fn, emit, opts, every=a.every, until=until,
-                         on_trigger=on_trigger)
+                         on_trigger=on_trigger, market=market)
     return code
 
 
 def cmd_watchlist(a):
     cfg = read_config(a.config)
-    opts = _opts(a, cfg)
     if not os.path.exists(a.watchlist):
         raise EntryError("no watchlist at %s: run /trader-scanner first (it writes the hits there)" % a.watchlist)
     try:
@@ -877,7 +936,8 @@ def cmd_watchlist(a):
     rows = []
     for i, h in enumerate(hits):
         sym = str(h["symbol"]).upper()
-        o = dict(opts)
+        m = market_for(sym, a.instrument, a.session_open, a.session_close)
+        o = _opts(a, cfg, m)
         if a.setup == "level" and o["level"] is None:
             o["level"] = h.get("level")
         try:
@@ -885,8 +945,8 @@ def cmd_watchlist(a):
                 raise EntryError("needs a level: --level PRICE or a \"level\" in the watchlist")
             if i and not a.offline:
                 _sleep(PAUSE)
-            chart, when = _load(a, sym, now)
-            rows.append((sym, evaluate(chart, when, **o), None))
+            chart, when = _load(a, sym, now, m)
+            rows.append((sym, evaluate(chart, when, market=m, **o), None))
         except EntryError as e:
             rows.append((sym, None, str(e)))
     if a.json:
@@ -925,6 +985,10 @@ def main(argv=None):
         p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
         p.add_argument("--config", default="trader/config.json")
+        p.add_argument("--instrument", choices=["auto", "equity", "xauusd"], default="auto",
+                       help="which clock: auto (a gold ticker gets the gold clock), equity, or xauusd")
+        p.add_argument("--session-open", metavar="HH:MM", help="move the session open (New York time)")
+        p.add_argument("--session-close", metavar="HH:MM", help="move the session close (New York time)")
 
     p = sub.add_parser("check", help="the setup's status right now")
     p.add_argument("symbol")

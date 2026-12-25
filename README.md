@@ -152,6 +152,35 @@ for the 60 days to October 19 2026, the 10:15 AM opening-range scan, Yahoo's
 TSLA headlines that morning, the House Clerk's 2026 index, real PTR text and
 real XBRL facts. They reproduce every number in the example above.
 
+## Gold (XAUUSD)
+
+Three of the eleven know a second clock. `trader-entry`, `trader-exit` and
+`trader-alerts` accept `--instrument auto|equity|xauusd`. The default, `auto`,
+reads the ticker: `XAUUSD`, `XAU`, `GC=F` and `SI=F` get the gold profile,
+everything else gets the NYSE with the same numbers it always had.
+
+| | US equities | gold (XAUUSD, GC=F) |
+| --- | --- | --- |
+| Yahoo ticker | `TSLA` | `XAUUSD` becomes `XAUUSD=X` |
+| session | 09:30 to 16:00 ET | 08:00 to 17:00 ET, the New York window |
+| opening range | 09:30 | 08:00, moveable with `--session-open` |
+| holidays | NYSE | CME metals: New Year's Day, Good Friday, Christmas Day |
+| entries | 09:45 to 15:30 | 08:30 to 16:30 |
+| flat by | 15:55 | 16:45, before the 17:00 break |
+
+```bash
+python3 trader-entry/entry.py check XAUUSD --write
+python3 trader-exit/exit.py plan --from trader/entry.json       # flat by 16:45
+python3 trader-alerts/alerts.py clock --instrument xauusd       # CME metals open?
+```
+
+Gold trades 18:00 to 17:00 ET from Sunday evening. The pack watches the New
+York window only, where the volume is, and CME's early closes on half days are
+not modelled. The scanner, the Time Machine, the budget, the risk check and the
+broker are still US-equity: they size and route shares, and a plan on gold stops
+at the alerts. `trader-entry`, `trader-exit` and `trader-alerts` each ship
+`instruments.py`, and the tests fail if those three copies drift apart.
+
 ## Fine print
 
 **Not financial advice.** This is software that reads public data and does

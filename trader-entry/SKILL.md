@@ -114,6 +114,35 @@ Next: set the stop and target BEFORE you buy: /trader-exit (exit.py plan --from 
 With `--min-volume-x 1` the 10:10 bar is too thin (0.60x the range's volume)
 and the trigger moves to 10:35 AM at 365.75 (the 10:30 bar, 7.98x).
 
+## Gold (XAUUSD)
+
+The same rule runs on spot gold and on COMEX futures, on the gold clock
+instead of the NYSE one. `--instrument auto` (the default) picks it from the
+ticker: `XAUUSD`, `XAU`, `GC=F`, `SI=F` and friends get gold; anything else
+gets the NYSE, exactly as before.
+
+| | US equities | gold (XAUUSD) |
+| --- | --- | --- |
+| Yahoo ticker | the ticker | `XAUUSD` becomes `XAUUSD=X`, `GC=F` stays `GC=F` |
+| session | 09:30 to 16:00 ET | 08:00 to 17:00 ET, the New York window |
+| opening range | 09:30 | 08:00 (`--session-open` moves it) |
+| holidays | NYSE | CME metals: New Year's Day, Good Friday, Christmas Day |
+| entries | 09:45 to 15:30 | 08:30 to 16:30 |
+| `--instrument` | `equity` | `xauusd` |
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check XAUUSD
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check GC=F --instrument xauusd
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check XAUUSD --session-open 03:00 --session-close 12:00
+```
+
+Two honest limits. Gold trades 18:00 to 17:00 ET from Sunday evening; this
+watches the New York window only, because that is where the volume is, and it
+is flat before the 17:00 break. And CME's early closes on half days are not
+modelled: on those days treat the cutoff as earlier than it says. The scanner,
+the Time Machine, the budget, the risk check and the broker stay US-equity;
+this skill, the exit planner and the alerts are the three that know gold.
+
 ## Rules
 
 - Bar by bar, on free Yahoo 1-minute or 5-minute bars. They are unofficial

@@ -48,6 +48,7 @@ import argparse
 import csv
 import datetime
 import gzip
+import importlib.util
 import io
 import json
 import os
@@ -94,6 +95,38 @@ CALENDAR_YEARS = (2026, 2027)
 OPEN = datetime.time(9, 30)
 CLOSE = datetime.time(16, 0)
 EARLY = datetime.time(13, 0)
+
+_INSTRUMENTS = None
+
+
+def _instruments():
+    """The instrument profiles that ship next to this tool. Each skill folder
+    installs on its own, so the file is loaded from its path, not imported."""
+    global _INSTRUMENTS
+    if _INSTRUMENTS is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instruments.py")
+        spec = importlib.util.spec_from_file_location("trader_instruments", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _INSTRUMENTS = mod
+    return _INSTRUMENTS
+
+
+def equity_market():
+    """The NYSE profile, from this tool's own holiday calendar."""
+    return _instruments().equity(NYSE_HOLIDAYS, NYSE_EARLY_CLOSE, CALENDAR_YEARS, OPEN, CLOSE, EARLY)
+
+
+def market_for(sym, instrument="auto", open_text=None, close_text=None):
+    """The profile for one symbol: a gold ticker gets the gold clock."""
+    open_t = parse_clock(open_text, "--session-open") if open_text else None
+    close_t = parse_clock(close_text, "--session-close") if close_text else None
+    if open_t and close_t and open_t >= close_t:
+        raise AlertError("--session-open must be before --session-close")
+    try:
+        return _instruments().for_symbol(sym, instrument, equity_market(), open_t, close_t)
+    except ValueError as e:
+        raise AlertError(str(e))
 
 
 class AlertError(Exception):
@@ -145,32 +178,26 @@ def parse_now(text):
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
-def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NYSE holiday: " + name
-    return True, ""
+def trading_day(d, market=None):
+    """(is_trading_day, reason). Weekends and the market's holiday list."""
+    return (market or equity_market()).trading_day(d)
 
 
-def session(d):
+def session(d, market=None):
     """(open_time, close_time) in New York time, or None if closed all day."""
-    ok, _ = trading_day(d)
-    if not ok:
-        return None
-    return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
+    return (market or equity_market()).session(d)
 
 
-def market_status(now_utc):
+def market_status(now_utc, market=None):
+    market = market or equity_market()
     local = to_eastern(now_utc)
     d = local.date()
-    ok, reason = trading_day(d)
+    ok, reason = market.trading_day(d)
     st = {"now_new_york": local.strftime("%Y-%m-%d %H:%M"), "date": d.isoformat(),
-          "weekday": local.strftime("%A"), "calendar_known": d.year in CALENDAR_YEARS,
-          "open": False, "reason": reason, "early_close": NYSE_EARLY_CLOSE.get(d.isoformat())}
-    s = session(d)
+          "weekday": local.strftime("%A"), "calendar_known": d.year in market.calendar_years,
+          "open": False, "reason": reason, "early_close": market.early_close.get(d.isoformat()),
+          "venue": market.venue, "instrument": market.kind, "note": market.note}
+    s = market.session(d)
     if s:
         o, c = s
         st["opens"], st["closes"] = o.strftime("%H:%M"), c.strftime("%H:%M")
@@ -184,8 +211,8 @@ def market_status(now_utc):
     # next open
     nd = d if (s and local.time() < s[0]) else d + datetime.timedelta(days=1)
     for _ in range(15):
-        if session(nd):
-            st["next_open"] = "%s 09:30" % nd.isoformat()
+        if market.session(nd):
+            st["next_open"] = "%s %s" % (nd.isoformat(), market.open.strftime("%H:%M"))
             break
         nd += datetime.timedelta(days=1)
     return st
@@ -197,8 +224,10 @@ def stooq_url(sym):
     return "https://stooq.com/q/l/?s=%s.us&f=sd2t2ohlcv&h&e=csv" % sym.lower().replace(".", "-")
 
 
-def yahoo_url(sym, host=YAHOO_HOSTS[0]):
-    return "https://%s/v8/finance/chart/%s?range=1d&interval=1d" % (host, sym.upper().replace(".", "-"))
+def yahoo_url(sym, host=YAHOO_HOSTS[0], market=None):
+    """XAUUSD -> XAUUSD=X, BRK.B -> BRK-B, TSLA -> TSLA."""
+    market = market or market_for(sym)
+    return "https://%s/v8/finance/chart/%s?range=1d&interval=1d" % (host, market.ticker(sym))
 
 
 def parse_stooq(text, sym):
@@ -278,12 +307,12 @@ def fetch(url, timeout=20):
     return text
 
 
-def fetch_yahoo(sym, timeout=20):
+def fetch_yahoo(sym, timeout=20, market=None):
     """query2 first. A 429 waits BACKOFF seconds and tries once more; a 429 or a 5xx
     after that moves on to query1. A 404 comes back as Yahoo's own error JSON."""
     last = None
     for host in YAHOO_HOSTS:
-        url = yahoo_url(sym, host)
+        url = yahoo_url(sym, host, market)
         code, text = _get(url, timeout)
         if code == 429:
             _sleep(BACKOFF)
@@ -310,19 +339,24 @@ def _offline_text(folder, source, sym):
     raise AlertError("no offline quote file %s" % base)
 
 
-def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
-    """{SYM: quote} and [errors]. One request per ticker, with a pause between."""
+def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE, instrument="auto"):
+    """{SYM: quote} and [errors]. One request per ticker, with a pause between.
+
+    instrument: "auto" maps a gold ticker to its Yahoo ticker (XAUUSD -> XAUUSD=X)
+    and leaves everything else alone; "equity"/"xauusd" forces one clock."""
     quotes, errors = {}, []
     for i, sym in enumerate(symbols):
         sym = sym.upper()
+        market = market_for(sym, instrument)
         try:
             if offline:
-                text = _offline_text(offline, source, sym)
+                text = _offline_text(offline, source, market.canonical(sym))
             else:
                 if i and pause:
                     _sleep(pause)
-                text = fetch(stooq_url(sym)) if source == "stooq" else fetch_yahoo(sym)
-            quotes[sym] = parse_stooq(text, sym) if source == "stooq" else parse_yahoo(text, sym)
+                text = fetch(stooq_url(sym)) if source == "stooq" else fetch_yahoo(sym, market=market)
+            quotes[sym] = (parse_stooq(text, sym) if source == "stooq"
+                           else parse_yahoo(text, market.canonical(sym)))
         except AlertError as e:
             errors.append(str(e))
     return quotes, errors
@@ -376,6 +410,23 @@ def _read(path, default):
 
 PRICE_TYPES = {"above", "below", "stop", "target", "pct_move", "opening_bell", "time"}
 NO_QUOTE = {"opening_bell", "time"}
+
+
+def parse_clock(text, what):
+    """HH:MM in New York time."""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise AlertError("%s wants a New York time like 16:45, not %r" % (what, text))
+    return datetime.time(int(m.group(1)), int(m.group(2)))
+
+
+def _clock_symbol(rules):
+    """Which clock a rule set sits on: one gold rule means the gold clock."""
+    for r in rules:
+        sym = str((r or {}).get("symbol") or "").upper()
+        if _instruments().is_gold(sym):
+            return sym
+    return "TSLA"
 
 
 def _hhmm(text):
@@ -441,9 +492,11 @@ def evaluate(rules, quotes, status, state, now_utc):
         typ = {"stop": "below", "target": "above"}.get(r["type"], r["type"])
         if typ == "opening_bell":
             if status["open"] and not _rang_today(rung.get(rid), today):
-                rings.append({"id": rid, "symbol": "", "message": "Opening bell: the NYSE is open (%s New York)%s."
-                              % (status["now_new_york"], (", early close at 1:00 p.m. today, "
-                                                          + status["early_close"]) if status.get("early_close") else "")})
+                rings.append({"id": rid, "symbol": "", "message": "%s: %s is open (%s New York)%s."
+                              % ("Opening bell" if status.get("venue", "NYSE") == "NYSE" else "Session open",
+                                 status.get("venue", "NYSE"), status["now_new_york"],
+                                 (", early close at 1:00 p.m. today, "
+                                  + status["early_close"]) if status.get("early_close") else "")})
                 rung[rid] = stamp
             continue
         if typ == "time":
@@ -497,11 +550,12 @@ def _n(x):
     return str(int(x)) if x == int(x) else "%.2f" % x
 
 
-def rules_from_plan(plan, cfg_flat_by=None):
+def rules_from_plan(plan, cfg_flat_by=None, market=None):
     """trader/plan.json -> a stop alert, a target alert and a flat-by-close time alert, for the plan's day."""
     if not isinstance(plan, dict) or not plan.get("symbol"):
         raise AlertError("the plan has no symbol (run trader-exit first)")
     sym = str(plan["symbol"]).upper()
+    market = market or market_for(sym, plan.get("instrument") or "auto")
     out = []
     for key, typ, word in (("stop", "stop", "plan stop"), ("target", "target", "plan target")):
         v = plan.get(key)
@@ -510,7 +564,7 @@ def rules_from_plan(plan, cfg_flat_by=None):
         label = plan.get("%s_label" % key)
         out.append({"id": "%s-plan-%s" % (sym.lower(), key), "symbol": sym, "type": typ, "price": float(v),
                     "note": word + (": " + label if label else "")})
-    flat = plan.get("flat_by") or cfg_flat_by or "15:55"
+    flat = plan.get("flat_by") or cfg_flat_by or market.limits.get("flat_by") or "15:55"
     if _hhmm(flat) is None:
         raise AlertError("the plan's flat_by %r is not a time like 15:55" % flat)
     out.append({"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
@@ -543,19 +597,24 @@ def _dedupe(items):
 
 
 def cmd_clock(a):
-    st = market_status(parse_now(a.now))
+    market = market_for("XAUUSD" if a.instrument == "xauusd" else "TSLA",
+                        a.instrument, a.session_open, a.session_close)
+    st = market_status(parse_now(a.now), market)
     if a.json:
         print(json.dumps(st, indent=2))
     else:
-        print("New York %s (%s): NYSE %s, %s." % (st["now_new_york"], st["weekday"],
-                                                  "OPEN" if st["open"] else "closed", st["reason"]))
+        print("New York %s (%s): %s %s, %s." % (st["now_new_york"], st["weekday"], st["venue"],
+                                                "OPEN" if st["open"] else "closed", st["reason"]))
         if st.get("opens"):
             print("Today's session: %s to %s%s." % (st["opens"], st["closes"],
                                                     (" (early close: %s)" % st["early_close"]) if st.get("early_close") else ""))
+        if st.get("note"):
+            print("Note: %s." % st["note"])
         if not st["open"] and st.get("next_open"):
             print("Next open: %s New York." % st["next_open"])
         if not st["calendar_known"]:
-            print("Holiday list covers %s only: check nyse.com for this date." % " and ".join(map(str, CALENDAR_YEARS)))
+            print("Holiday list covers %s only: %s." % (" and ".join(map(str, market.calendar_years)),
+                                                        market.calendar_note))
     return 0 if st["open"] else 1
 
 
@@ -564,7 +623,7 @@ def cmd_quote(a):
     if not syms:
         raise AlertError("which tickers? alerts.py quote TSLA KO, or --holdings")
     now = parse_now(a.now)
-    quotes, errors = get_quotes(syms, a.source, a.offline)
+    quotes, errors = get_quotes(syms, a.source, a.offline, instrument=a.instrument)
     if a.write and quotes:
         write_prices(a.write, quotes, now, a.source)
     if a.json:
@@ -591,10 +650,11 @@ def cmd_check(a):
         raise AlertError("no rules in %s: add some with alerts.py add --from-plan" % a.rules)
     rules = doc["rules"]
     now = parse_now(a.now)
-    status = market_status(now)
+    market = market_for(_clock_symbol(rules), a.instrument, a.session_open, a.session_close)
+    status = market_status(now, market)
     watched = [r for r in rules if active(r, status["date"])]
     syms = _dedupe([str(r.get("symbol", "")).upper() for r in watched if r.get("type") not in NO_QUOTE])
-    quotes, errors = (get_quotes(syms, a.source, a.offline) if syms else ({}, []))
+    quotes, errors = (get_quotes(syms, a.source, a.offline, instrument=a.instrument) if syms else ({}, []))
     state = _read(a.state, {})
     rings, state = evaluate(rules, quotes, status, state, now)
     if not a.no_write:
@@ -605,8 +665,8 @@ def cmd_check(a):
         print(json.dumps({"market": status, "rings": rings, "errors": errors,
                           "quotes": {s: q["price"] for s, q in quotes.items()}}, indent=2))
     else:
-        print("NYSE %s (%s New York, %s)." % ("OPEN" if status["open"] else "closed", status["now_new_york"],
-                                              status["reason"]))
+        print("%s %s (%s New York, %s)." % (status["venue"], "OPEN" if status["open"] else "closed",
+                                            status["now_new_york"], status["reason"]))
         for r in rings:
             print("ALERT " + r["message"])
         if not rings:
@@ -630,7 +690,9 @@ def cmd_add(a):
         if plan is None:
             raise AlertError("no plan at %s (run trader-exit first)" % a.plan)
         cfg = _read(a.config, {}) if a.config else {}
-        new = rules_from_plan(plan, (cfg or {}).get("flat_by"))
+        new = rules_from_plan(plan, (cfg or {}).get("flat_by"),
+                              market_for(str(plan.get("symbol") or ""), a.instrument,
+                                         a.session_open, a.session_close))
         ids = {r["id"] for r in new}
         doc["rules"] = [r for r in doc["rules"] if r.get("id") not in ids] + new
         state = _read(a.state, {})
@@ -719,15 +781,23 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Price alerts and the NYSE clock (trader-alerts).")
     sub = ap.add_subparsers(dest="cmd")
 
+    def market_flags(p):
+        p.add_argument("--instrument", choices=["auto", "equity", "xauusd"], default="auto",
+                       help="which clock: auto (a gold ticker gets the gold clock), equity, or xauusd")
+        p.add_argument("--session-open", metavar="HH:MM", help="move the session open (New York time)")
+        p.add_argument("--session-close", metavar="HH:MM", help="move the session close (New York time)")
+
     def net(p):
         p.add_argument("--source", default="yahoo", choices=["yahoo", "stooq"])
         p.add_argument("--offline", metavar="DIR", help="read <source>-<TICKER>.json|csv files, no network")
         p.add_argument("--now", help="pretend it is this time (no offset = New York time)")
         p.add_argument("--json", action="store_true")
+        market_flags(p)
 
-    p = sub.add_parser("clock", help="is the NYSE open?")
+    p = sub.add_parser("clock", help="is the market open?")
     p.add_argument("--now")
     p.add_argument("--json", action="store_true")
+    market_flags(p)
     p = sub.add_parser("quote", help="latest delayed quotes")
     net(p)
     p.add_argument("symbols", nargs="*")
@@ -743,6 +813,7 @@ def main(argv=None):
     p.add_argument("--prices-out", default="trader/prices.json")
     p.add_argument("--no-write", action="store_true")
     p = sub.add_parser("add", help="add a rule")
+    market_flags(p)
     p.add_argument("--rules", default="trader/alerts.json")
     p.add_argument("--state", default="trader/state/alerts.json")
     p.add_argument("--symbol")

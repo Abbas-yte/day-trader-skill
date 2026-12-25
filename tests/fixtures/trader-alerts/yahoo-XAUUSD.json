@@ -1,0 +1,46 @@
+{
+ "chart": {
+  "result": [
+   {
+    "meta": {
+     "currency": "USD",
+     "symbol": "XAUUSD=X",
+     "exchangeName": "CCY",
+     "instrumentType": "CURRENCY",
+     "regularMarketPrice": 3665.1,
+     "regularMarketTime": 1797951600,
+     "regularMarketDayHigh": 3666.4,
+     "regularMarketDayLow": 3629.2,
+     "previousClose": 3618.4,
+     "chartPreviousClose": 3618.4,
+     "dataGranularity": "1d"
+    },
+    "timestamp": [
+     1797865200
+    ],
+    "indicators": {
+     "quote": [
+      {
+       "open": [
+        3630.0
+       ],
+       "high": [
+        3666.4
+       ],
+       "low": [
+        3629.2
+       ],
+       "close": [
+        3665.1
+       ],
+       "volume": [
+        0
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "error": null
+ }
+}

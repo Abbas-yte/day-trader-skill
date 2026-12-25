@@ -41,6 +41,7 @@ Exit codes: plan 0 = a plan, 1 = refused or an error. show 0 = a plan exists.
 import argparse
 import datetime
 import gzip
+import importlib.util
 import json
 import os
 import re
@@ -91,6 +92,39 @@ NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET
 OPEN = datetime.time(9, 30)
 CLOSE = datetime.time(16, 0)
 EARLY = datetime.time(13, 0)
+CALENDAR_YEARS = (2026, 2027)
+
+_INSTRUMENTS = None
+
+
+def _instruments():
+    """The instrument profiles that ship next to this tool. Each skill folder
+    installs on its own, so the file is loaded from its path, not imported."""
+    global _INSTRUMENTS
+    if _INSTRUMENTS is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instruments.py")
+        spec = importlib.util.spec_from_file_location("trader_instruments", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _INSTRUMENTS = mod
+    return _INSTRUMENTS
+
+
+def equity_market():
+    """The NYSE profile, from this tool's own holiday calendar."""
+    return _instruments().equity(NYSE_HOLIDAYS, NYSE_EARLY_CLOSE, CALENDAR_YEARS, OPEN, CLOSE, EARLY)
+
+
+def market_for(sym, instrument="auto", open_text=None, close_text=None):
+    """The profile for one symbol: a gold ticker gets the gold clock."""
+    open_t = parse_hhmm(open_text, "--session-open") if open_text else None
+    close_t = parse_hhmm(close_text, "--session-close") if close_text else None
+    if open_t and close_t and open_t >= close_t:
+        raise PlanError("--session-open must be before --session-close")
+    try:
+        return _instruments().for_symbol(sym, instrument, equity_market(), open_t, close_t)
+    except ValueError as e:
+        raise PlanError(str(e))
 
 
 class PlanError(Exception):
@@ -184,11 +218,9 @@ def ampm(t):
     return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
 
 
-def session(d):
+def session(d, market=None):
     """(open_time, close_time) in New York time, or None if closed all day."""
-    if d.weekday() >= 5 or d.isoformat() in NYSE_HOLIDAYS:
-        return None
-    return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
+    return (market or equity_market()).session(d)
 
 
 # ---------------------------------------------------------------- money math (Decimal, to the cent)
@@ -390,12 +422,13 @@ def read_text(path):
         return fh.read()
 
 
-def load_chart(sym, interval, day, offline=None):
-    ysym = sym.upper().replace(".", "-")
+def load_chart(sym, interval, day, offline=None, market=None):
+    market = market or equity_market()
+    ysym = market.ticker(sym)                 # XAUUSD -> XAUUSD=X, BRK.B -> BRK-B
     if offline:
         path = offline
         if os.path.isdir(offline):
-            path = os.path.join(offline, ysym + ".json")
+            path = os.path.join(offline, market.canonical(sym) + ".json")
             if not os.path.exists(path):
                 path += ".gz"
         if not os.path.exists(path):
@@ -439,10 +472,10 @@ def load_chart(sym, interval, day, offline=None):
     return {"bars": bars, "data_time": meta.get("regularMarketTime")}
 
 
-def session_bars(chart, day, interval, upto_slot=None, now_utc=None):
+def session_bars(chart, day, interval, upto_slot=None, now_utc=None, market=None):
     """Closed, on-grid bars of one New York session, oldest first (the live tick is dropped)."""
     step = INTERVALS[interval]
-    s = session(day)
+    s = session(day, market)
     if not s:
         return []
     open_dt = datetime.datetime.combine(day, s[0])
@@ -494,30 +527,37 @@ def read_json(path, what):
 
 def read_config(path):
     cfg = dict(DEFAULTS)
+    set_by_user = set()
     if path and os.path.exists(path):
         doc = read_json(path, "config")
         for k in DEFAULTS:
             if doc.get(k) is not None:
                 cfg[k] = doc[k]
+                set_by_user.add(k)
+    cfg["_from_file"] = set_by_user
     return cfg
 
 
-def resolve_flat_by(day, explicit, cfg, entry_time):
+def resolve_flat_by(day, explicit, cfg, entry_time, market=None):
     """(HH:MM, note). The config's flat-by moves up with a 1:00 p.m. early close."""
-    t = parse_hhmm(explicit or cfg.get("flat_by") or DEFAULTS["flat_by"], "--flat-by" if explicit else "flat_by")
+    market = market or equity_market()
+    by_user = cfg.get("_from_file") or set()
+    default_flat = (market.limits.get("flat_by") if "flat_by" not in by_user else None) or DEFAULTS["flat_by"]
+    t = parse_hhmm(explicit or (cfg.get("flat_by") if "flat_by" in by_user else None) or default_flat,
+                   "--flat-by" if explicit else "flat_by")
     note = ""
-    s = session(day) if day else None
+    s = session(day, market) if day else None
     if s:
         close_dt = datetime.datetime.combine(day, s[1])
         at = datetime.datetime.combine(day, t)
         if at >= close_dt:
             if explicit:
                 raise PlanError("--flat-by %s is at or after the %s close on %s" % (hm(t), ampm(s[1]), day))
-            moved = at - (datetime.datetime.combine(day, CLOSE) - close_dt)
-            if moved.time() <= OPEN:
+            moved = at - (datetime.datetime.combine(day, market.close) - close_dt)
+            if moved.time() <= market.open:
                 raise PlanError("flat_by %s in the config is at or after the close" % hm(t))
             t = moved.time()
-            note = "moved up for the 1:00 p.m. early close (%s)" % NYSE_EARLY_CLOSE.get(day.isoformat(), "")
+            note = "moved up for the 1:00 p.m. early close (%s)" % market.early_close.get(day.isoformat(), "")
     if entry_time and entry_time >= t:
         raise PlanError("the entry at %s is at or after your flat-by %s: there is no time left to hold it"
                         % (ampm(entry_time), hm(t)))
@@ -564,6 +604,7 @@ def gather(a):
 
 def build_plan(a, now_utc):
     info = gather(a)
+    market = market_for(info["symbol"], a.instrument, a.session_open, a.session_close)
     cfg = read_config(a.config)
     stop_text = a.stop
     if not stop_text:
@@ -584,15 +625,16 @@ def build_plan(a, now_utc):
     entry_time = parse_clock(info["entry_time"], "the entry time") if info["entry_time"] else None
     atr = atr_n = None
     if stop_rule == "atr":
-        chart = load_chart(info["symbol"], info["interval"], day, a.offline)
-        bars = session_bars(chart, day, info["interval"], info["entry_bar"], parse_now(a.now) if a.now else None)
+        chart = load_chart(info["symbol"], info["interval"], day, a.offline, market)
+        bars = session_bars(chart, day, info["interval"], info["entry_bar"],
+                            parse_now(a.now) if a.now else None, market)
         if len(bars) < 3:
             raise PlanError("an atr stop needs at least 3 closed %s bars of %s on %s by the entry; found %d"
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
                 atr, atr_n)
-    flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
+    flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time, market)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
         orr = {"high": float(cents(info["or_high"])), "low": float(cents(info["or_low"])),
@@ -605,6 +647,10 @@ def build_plan(a, now_utc):
             "target": float(c["target"]), "target_r": float(c["target_r"]), "target_label": c["target_label"],
             "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]), "flat_by": flat_by,
             "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+    if market.kind != "equity":
+        session_times = market.session(day) or (market.open, market.close)
+        plan.update(instrument=market.kind, venue=market.venue,
+                    session={"open": hm(session_times[0]), "close": hm(session_times[1])})
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
@@ -644,6 +690,10 @@ def describe(plan):
     out.append("  Risk a share  %s (%s%% of the entry)" % (money(plan["risk_per_share"]), pct))
     out.append("  Reward:risk   %s" % ratio(plan["reward_risk"]))
     out.append("  Flat by       %s ET, win or lose: no overnight hold" % plan["flat_by"])
+    if plan.get("instrument") and plan["instrument"] != "equity":
+        sess = plan.get("session") or {}
+        out.append("  Instrument    %s on %s, session %s to %s ET" % (
+            plan["symbol"], plan.get("venue") or "CME metals", sess.get("open", "??"), sess.get("close", "??")))
     out.append("Set before the entry. If price hits the stop, you are out; never move it further away.")
     out.append(NOTE)
     return out
@@ -711,6 +761,10 @@ def main(argv=None):
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")
     p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--instrument", choices=["auto", "equity", "xauusd"], default="auto",
+                   help="which clock: auto (a gold ticker gets the gold clock), equity, or xauusd")
+    p.add_argument("--session-open", metavar="HH:MM", help="move the session open (New York time)")
+    p.add_argument("--session-close", metavar="HH:MM", help="move the session close (New York time)")
     p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop")
     p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
     p.add_argument("--write", nargs="?", const="trader/plan.json", metavar="PATH",

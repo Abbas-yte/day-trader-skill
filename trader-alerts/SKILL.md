@@ -85,6 +85,40 @@ close, so "flat by close" at 15:55 rings at 12:55 on those days.
   `get_stock_snapshot`, IBKR `get_price_snapshot`) and write it into
   `trader/prices.json` as `{"as_of": "...Z", "prices": {"TSLA": 366.48}}`.
 
+## Gold (XAUUSD)
+
+The same rule runs on spot gold and on COMEX futures, on the gold clock
+instead of the NYSE one. `--instrument auto` (the default) picks it from the
+ticker: `XAUUSD`, `XAU`, `GC=F`, `SI=F` and friends get gold; anything else
+gets the NYSE, exactly as before.
+
+| | US equities | gold (XAUUSD) |
+| --- | --- | --- |
+| Yahoo ticker | the ticker | `XAUUSD` becomes `XAUUSD=X`, `GC=F` stays `GC=F` |
+| session | 09:30 to 16:00 ET | 08:00 to 17:00 ET, the New York window |
+| opening range | 09:30 | 08:00 (`--session-open` moves it) |
+| holidays | NYSE | CME metals: New Year's Day, Good Friday, Christmas Day |
+| flat by | 15:55 | 16:45, before the 17:00 break |
+| `--instrument` | `equity` | `xauusd` |
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/alerts.py" clock --instrument xauusd
+python3 "${CLAUDE_SKILL_DIR}/alerts.py" quote XAUUSD       # reads Yahoo's XAUUSD=X
+python3 "${CLAUDE_SKILL_DIR}/alerts.py" check              # rings the gold clock if a rule is gold
+```
+
+`clock` and `check` print the market they are reading (`NYSE` or `CME metals`),
+and `check` takes the gold clock from the rules themselves when
+`--instrument auto` is left alone, so a plan on XAUUSD rings its 16:45 flat-by
+and not the 16:00 NYSE one.
+
+Two honest limits. Gold trades 18:00 to 17:00 ET from Sunday evening; this
+uses the New York window only, because that is where the volume is. And CME's
+early closes on half days are not modelled: on those days the close is earlier
+than the tool says. The scanner, the Time Machine, the budget, the risk check
+and the broker stay US-equity; the entry timer, the exit planner and the alerts
+are the three that know gold.
+
 ## The NYSE clock
 
 Regular session 9:30 a.m. to 4:00 p.m. New York time, closed on weekends and

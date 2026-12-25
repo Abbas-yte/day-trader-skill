@@ -105,6 +105,39 @@ Exit plan: TSLA long, Mon 2026-10-19, opening-range breakout on 5-minute bars
 The default 2R target would be 364.18 + 2 x 5.86 = 375.90. trader-budget then
 sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
 
+## Gold (XAUUSD)
+
+The same rule runs on spot gold and on COMEX futures, on the gold clock
+instead of the NYSE one. `--instrument auto` (the default) picks it from the
+ticker: `XAUUSD`, `XAU`, `GC=F`, `SI=F` and friends get gold; anything else
+gets the NYSE, exactly as before.
+
+| | US equities | gold (XAUUSD) |
+| --- | --- | --- |
+| Yahoo ticker | the ticker | `XAUUSD` becomes `XAUUSD=X`, `GC=F` stays `GC=F` |
+| session | 09:30 to 16:00 ET | 08:00 to 17:00 ET, the New York window |
+| opening range | 09:30 | 08:00 (`--session-open` moves it) |
+| holidays | NYSE | CME metals: New Year's Day, Good Friday, Christmas Day |
+| flat by | 15:55 | 16:45, before the 17:00 break |
+| `--instrument` | `equity` | `xauusd` |
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --from trader/entry.json --instrument xauusd
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol XAUUSD --entry 3644.20 --or-high 3642.00 --or-low 3629.20
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol XAUUSD --entry 3644.20 --or-high 3642.00 --or-low 3629.20 --session-close 16:00
+```
+
+A gold plan records `instrument`, `venue` and the `session` it was made on, so
+the alerts ring against the right close, and a `--flat-by` at or after the
+gold close is refused instead of quietly accepted.
+
+Two honest limits. Gold trades 18:00 to 17:00 ET from Sunday evening; this
+uses the New York window only, because that is where the volume is. And CME's
+early closes on half days are not modelled: on those days the close is earlier
+than the tool says. The scanner, the Time Machine, the budget, the risk check
+and the broker stay US-equity; the entry timer, this planner and the alerts
+are the three that know gold.
+
 ## Rules
 
 - The stop and the target are set before the entry, never after.
